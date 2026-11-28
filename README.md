@@ -70,7 +70,9 @@ google gemini or any openai-compatible endpoint (openrouter, groq, local).
 backup provider supported — its type (gemini / openai-compatible) is chosen
 separately in settings, so a gemini key can be pasted into the backup slot.
 message text leaves the phone only with the «видит текст сообщений» switch on;
-ai off means zero network requests.
+ai off means zero network requests. while ai is on, the model list is refreshed
+at startup and every 5 minutes («авто-обновление списка моделей» switch), so the
+model picker is populated without pressing the fetch button.
 
 ## temper
 

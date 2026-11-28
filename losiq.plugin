@@ -62,7 +62,7 @@ __description__ = (
     "Реплики может генерировать нейросеть (Gemini или любой OpenAI-совместимый API)."
 )
 __author__ = "@shizukiqx"
-__version__ = "3.2"
+__version__ = "3.3"
 __app_version__ = ">=12.10.6"
 __sdk_version__ = ">=1.4.5.7"
 __category__ = ["fun", "integrations"]
@@ -2777,7 +2777,6 @@ AI_PRESETS = [
     },
 ]
 AI_PROVIDER_NAMES = [p["name"] for p in AI_PRESETS]
-AI_PROVIDERS = AI_PROVIDER_NAMES
 AI_GEMINI_URL = "https://generativelanguage.googleapis.com/v1beta"
 AI_GEMINI_MODEL = "gemini-2.5-flash"
 AI_OPENAI_URL = "https://api.openai.com/v1"
@@ -2791,8 +2790,10 @@ AI_BACKOFF = 60.0
 AI_ERR_GAP = 90.0
 AI_MAX_CHARS = 80
 AI_HISTORY = 6
-AI_ERR_TEXT = "ИИ: проверь ключ и модель"
 AI_TEXT_MAX = 200
+AI_USER_AGENT = "Mozilla/5.0 (luz1k_pet plugin)"
+MODELS_AUTO_INTERVAL = 5 * 60.0
+MODELS_CACHE_LIMIT = 200
 MOODS = (
     "neutral", "happy", "love", "laugh", "excited", "surprised",
     "scared", "angry", "sad", "sleepy", "wave", "dizzy", "music",
@@ -3974,6 +3975,7 @@ class Luz1kPetPlugin(BasePlugin):
         self._fetched_models = [[], []]
         self._fetching_models = [False, False]
         self._auto_route_idx = 0
+        self._models_thread_started = False
 
         self._brain = None
         self._brain_save_r = None
@@ -3984,6 +3986,7 @@ class Luz1kPetPlugin(BasePlugin):
 
     def on_plugin_load(self):
         self._reload_cfg()
+        self._restore_models_cache()
         self._migrate_avatar_pool()
         self._handler = Handler(Looper.getMainLooper())
         self._tick_r = R(self._tick)
@@ -4012,6 +4015,7 @@ class Luz1kPetPlugin(BasePlugin):
         self._msg_delegate = NewMessagesDelegate(self)
         self._on_ui(self._add_observers)
         run_on_ui_thread(lambda: self._start(greet=True))
+        self._start_models_auto_loop()
 
     def on_plugin_unload(self):
         self._unloaded = True
@@ -4316,9 +4320,17 @@ class Luz1kPetPlugin(BasePlugin):
                 icon="msg_secret",
                 on_change=lambda v: self._on_cfg_change("ai_key", str(v or "").strip()),
             ),
+            Switch(
+                key="ai_models_autofetch",
+                text="Авто-обновление списка моделей",
+                default=True,
+                subtext="Сам скачивает GET /models при запуске Telegram и каждые 5 минут, пока ИИ включён",
+                icon="msg_download",
+                on_change=lambda v: self._on_cfg_change("ai_models_autofetch", v),
+            ),
             Text(
-                text="Авто-запрос списка моделей (GET /models)",
-                subtext="Скачать актуальные доступные модели с сервера по ключу выше",
+                text="Запросить список моделей сейчас",
+                subtext="GET /models по ключу выше; первая модель из списка станет выбранной",
                 icon="msg_download",
                 accent=True,
                 on_click=lambda _v=None: run_on_ui_thread(lambda: self._fetch_models_async(0)),
@@ -4373,8 +4385,8 @@ class Luz1kPetPlugin(BasePlugin):
                 on_change=lambda v: self._on_cfg_change("ai2_key", str(v or "").strip()),
             ),
             Text(
-                text="Авто-запрос моделей резервного API",
-                subtext="Получить список моделей для второго слота через GET /models",
+                text="Запросить модели резервного API сейчас",
+                subtext="GET /models для второго провайдера; первая модель станет выбранной",
                 icon="msg_download",
                 accent=True,
                 on_click=lambda _v=None: run_on_ui_thread(lambda: self._fetch_models_async(1)),
@@ -4527,6 +4539,8 @@ class Luz1kPetPlugin(BasePlugin):
         ]
 
     def _reload_cfg(self):
+        ai2_provider = self.get_setting("ai2_provider", 1)
+        ai2_provider = 1 if ai2_provider in (None, "") else int(ai2_provider)
         self._cfg = {
             "show": bool(self.get_setting("show", True)),
             "size": int(self.get_setting("size", 1) or 0),
@@ -4555,13 +4569,14 @@ class Luz1kPetPlugin(BasePlugin):
             "ai_model": str(self.get_setting("ai_model", "") or "").strip(),
             "ai_fetched_idx": int(self.get_setting("ai_fetched_idx", 0) or 0),
             "ai_autoroute": bool(self.get_setting("ai_autoroute", True)),
+            "ai_models_autofetch": bool(self.get_setting("ai_models_autofetch", True)),
             "ai_chat": int(self.get_setting("ai_chat", 1) or 0),
             "ai_moods": bool(self.get_setting("ai_moods", True)),
             "ai_move": bool(self.get_setting("ai_move", True)),
             "ai2_url": str(self.get_setting("ai2_url", "") or "").strip(),
             "ai2_key": str(self.get_setting("ai2_key", "") or "").strip(),
             "ai2_model": str(self.get_setting("ai2_model", "") or "").strip(),
-            "ai2_provider": int(self.get_setting("ai2_provider", 1) or 1),
+            "ai2_provider": ai2_provider,
             "ai2_fetched_idx": int(self.get_setting("ai2_fetched_idx", 0) or 0),
             "ai_text": bool(self.get_setting("ai_text", False)),
             "ai_persona": str(self.get_setting("ai_persona", "") or "").strip(),
@@ -5246,9 +5261,13 @@ class Luz1kPetPlugin(BasePlugin):
         self._last_chat_reply = choice
         return choice
 
-    def _ai_system(self, key, base):
+    def _ai_system(self, kind, base, cfg=None):
         overrides = AVATAR_SYSTEM_PROMPTS.get(self._avatar_key())
-        return overrides.get(key, base) if overrides else base
+        system = overrides.get(kind, base) if overrides else base
+        persona = (cfg or {}).get("ai_persona")
+        if persona:
+            system += " Дополнительно к характеру: " + str(persona)
+        return system
 
     def _avatar_files(self):
         """Встроенные аватары, затем все luz1k_avatar*.png/jpg из папки плагина."""
@@ -7503,19 +7522,17 @@ class Luz1kPetPlugin(BasePlugin):
             name = str(self._brain.data.get("tg_name") or "").strip()
         return name[:30] or None
 
+    def _brain_active(self):
+        return self._brain is not None and bool(self._cfg.get("brain_enabled", True))
+
     def _brain_init(self):
         try:
             brain = Luz1kBrain(self._brain_path())
             brain.load(str(self.get_setting("brain_json", "") or ""))
             if brain.data["created"] <= 0:
-                seeded = 0
-                for kind, key in (("pet", "pets_count"),):
-                    count = int(self.get_setting(key, 0) or 0)
-                    if count > 0:
-                        brain.data["stats"][kind] = count
-                        seeded += count
-                if seeded:
-                    pets = brain.data["stats"].get("pet", 0)
+                pets = int(self.get_setting("pets_count", 0) or 0)
+                if pets > 0:
+                    brain.data["stats"]["pet"] = pets
                     cleaned = brain.data["stats"].get("clean", 0)
                     brain.data["bond"] = min(45.0, BOND_START + pets * 0.4 + cleaned * 0.5)
             self._brain = brain
@@ -7528,14 +7545,13 @@ class Luz1kPetPlugin(BasePlugin):
             self._brain = None
 
     def _brain_session(self):
-        brain = self._brain
-        if brain is None or not self._cfg.get("brain_enabled", True):
+        if not self._brain_active():
             return
         try:
             tg_name = self._tg_first_name()
             if tg_name:
-                brain.data["tg_name"] = tg_name
-            brain.session_start()
+                self._brain.data["tg_name"] = tg_name
+            self._brain.session_start()
             self._brain_dirty()
         except Exception as e:
             log(f"[{__id__}] brain session error: {e}")
@@ -7578,46 +7594,42 @@ class Luz1kPetPlugin(BasePlugin):
         self._toast("Кто я? Где я? Привет!")
 
     def _mem(self, kind, detail=None, bond=0.0):
-        brain = self._brain
-        if brain is None or not self._cfg.get("brain_enabled", True):
+        if not self._brain_active():
             return
         try:
-            brain.record(kind, detail, bond=bond)
+            self._brain.record(kind, detail, bond=bond)
             self._brain_dirty()
         except Exception as e:
             log(f"[{__id__}] brain record error: {e}")
 
     def _remember_incoming(self, dialog_id, name, keyword):
-        brain = self._brain
-        if brain is None or not self._cfg.get("brain_enabled", True):
+        if not self._brain_active():
             return
         try:
-            brain.chat_msg(dialog_id, name, None, True)
-            brain.record("msg_in", name, episode=keyword is None)
+            self._brain.chat_msg(dialog_id, name, None, True)
+            self._brain.record("msg_in", name, episode=keyword is None)
             if keyword:
-                brain.record(keyword, name)
+                self._brain.record(keyword, name)
             self._brain_dirty()
         except Exception as e:
             log(f"[{__id__}] brain incoming error: {e}")
 
     def _remember_sent(self, ctx, length):
-        brain = self._brain
-        if brain is None or not self._cfg.get("brain_enabled", True):
+        if not self._brain_active():
             return
         try:
-            brain.chat_msg(self._chat_dialog, ctx.get("name"), ctx.get("kind"), False)
+            self._brain.chat_msg(self._chat_dialog, ctx.get("name"), ctx.get("kind"), False)
             self._mem("essay" if length > 300 else "msg_out", ctx.get("name"), bond=0.15)
         except Exception as e:
             log(f"[{__id__}] brain sent error: {e}")
 
     def _remember_chat_open(self, fragment, dialog_id, visits):
-        brain = self._brain
-        if brain is None or not self._cfg.get("brain_enabled", True):
+        if not self._brain_active():
             return visits
         try:
             is_self, name = self._chat_name(fragment)
             label = "Избранное" if is_self else name
-            total = brain.chat_visit(dialog_id, label, self._chat_kind(fragment))
+            total = self._brain.chat_visit(dialog_id, label, self._chat_kind(fragment))
             self._mem("chat_open", label)
             return max(visits, total)
         except Exception as e:
@@ -7625,28 +7637,25 @@ class Luz1kPetPlugin(BasePlugin):
             return visits
 
     def _remember_track(self, track):
-        brain = self._brain
-        if brain is None or not self._cfg.get("brain_enabled", True):
+        if not self._brain_active():
             return
         try:
-            brain.track(track)
+            self._brain.track(track)
             self._mem("music", track)
         except Exception as e:
             log(f"[{__id__}] brain track error: {e}")
 
     def _brain_said(self, text):
-        brain = self._brain
-        if brain is None or not self._cfg.get("brain_enabled", True):
+        if not self._brain_active():
             return
         try:
-            brain.add_said(text)
+            self._brain.add_said(text)
             self._brain_dirty()
         except Exception as e:
             log(f"[{__id__}] brain said error: {e}")
 
     def _brain_learn(self, remember):
-        brain = self._brain
-        if brain is None or not self._cfg.get("brain_enabled", True) or not self._cfg.get("brain_learn", True):
+        if not self._brain_active() or not self._cfg.get("brain_learn", True):
             return
         try:
             changed = False
@@ -7654,7 +7663,7 @@ class Luz1kPetPlugin(BasePlugin):
                 fact = fact.strip()
                 if not fact:
                     continue
-                if brain.add_note(fact):
+                if self._brain.add_note(fact):
                     log(f"[{__id__}] brain learned: {fact}")
                     changed = True
             if changed:
@@ -7663,11 +7672,10 @@ class Luz1kPetPlugin(BasePlugin):
             log(f"[{__id__}] brain learn error: {e}")
 
     def _brain_prompt(self):
-        brain = self._brain
-        if brain is None or not self._cfg.get("brain_enabled", True) or not self._cfg.get("brain_share", True):
+        if not self._brain_active() or not self._cfg.get("brain_share", True):
             return ""
         try:
-            text = brain.prompt_block(self._user_name(), self._cfg.get("brain_about"))
+            text = self._brain.prompt_block(self._user_name(), self._cfg.get("brain_about"))
             name = self._pet_name()
             if name != "Луз1к":
                 text = text.replace("Память Луз1к", "Память " + name)
@@ -7677,9 +7685,9 @@ class Luz1kPetPlugin(BasePlugin):
             return ""
 
     def _brain_static(self, category, name=None):
-        brain = self._brain
-        if brain is None or not self._cfg.get("brain_enabled", True):
+        if not self._brain_active():
             return None
+        brain = self._brain
         try:
             user = self._user_name()
             roll = random.random()
@@ -7703,20 +7711,24 @@ class Luz1kPetPlugin(BasePlugin):
             log(f"[{__id__}] brain static error: {e}")
         return None
 
-    def _on_provider_select(self, slot, idx):
-        key = "ai_provider" if slot == 0 else "ai2_provider"
-        fetched_key = "ai_fetched_idx" if slot == 0 else "ai2_fetched_idx"
-        self._cfg[key] = idx
-        self._ai_bo[slot] = 0.0
-        self._fetched_models[slot] = []
-        self._cfg[fetched_key] = 0
+    def _save_setting(self, key, value, reload_settings=False):
+        """reload_settings есть не во всех версиях SDK."""
         try:
-            self.set_setting(fetched_key, 0, reload_settings=True)
+            self.set_setting(key, value, reload_settings=reload_settings)
         except Exception:
             try:
-                self.set_setting(fetched_key, 0)
+                self.set_setting(key, value)
             except Exception:
                 pass
+
+    def _on_provider_select(self, slot, idx):
+        prefix = "ai" if slot == 0 else "ai2"
+        self._cfg[f"{prefix}_provider"] = idx
+        self._ai_bo[slot] = 0.0
+        self._fetched_models[slot] = []
+        self._cfg[f"{prefix}_fetched_idx"] = 0
+        self._save_models_cache(slot)
+        self._save_setting(f"{prefix}_fetched_idx", 0, reload_settings=True)
 
     def _resolve_provider_cfg(self, slot=0):
         cfg = self._cfg
@@ -7725,82 +7737,136 @@ class Luz1kPetPlugin(BasePlugin):
         p_idx = clamp(int(cfg.get(f"{prefix}_provider", default_p) or 0), 0, len(AI_PRESETS) - 1)
         preset = AI_PRESETS[p_idx]
 
-        custom_url = str(cfg.get(f"{prefix}_url") or "").strip().rstrip("/")
-        url = custom_url if custom_url else preset["url"]
+        url = str(cfg.get(f"{prefix}_url") or "").strip().rstrip("/") or preset["url"]
         if not url.lower().startswith(("http://", "https://")):
             url = "https://" + url
 
-        key = str(cfg.get(f"{prefix}_key") or "").strip()
-        custom_model = str(cfg.get(f"{prefix}_model") or "").strip()
-
-        if not custom_model and self._fetched_models[slot]:
+        model = str(cfg.get(f"{prefix}_model") or "").strip()
+        if not model and self._fetched_models[slot]:
             sel_idx = int(cfg.get(f"{prefix}_fetched_idx", 0) or 0)
             if 0 < sel_idx <= len(self._fetched_models[slot]):
-                custom_model = self._fetched_models[slot][sel_idx - 1]
+                model = self._fetched_models[slot][sel_idx - 1]
 
-        model = custom_model if custom_model else preset["default_model"]
         return {
             "type": preset["type"],
             "url": url,
-            "key": key,
-            "model": model,
+            "key": str(cfg.get(f"{prefix}_key") or "").strip(),
+            "model": model or preset["default_model"],
             "ai_persona": cfg.get("ai_persona"),
-            "ai_key": key,
-            "ai_url": url,
-            "ai_model": model,
-            "ai_provider": 1 if preset["type"] == "openai" else 0,
         }
 
-    def _fetch_models_async(self, slot=0):
+    def _restore_models_cache(self):
+        """Списки из кэша нужны, чтобы выбор модели работал до первого запроса."""
+        for slot in (0, 1):
+            try:
+                raw = str(self.get_setting(f"ai_fetched_models{slot}", "") or "")
+                models = json.loads(raw) if raw else []
+            except Exception as e:
+                log(f"[{__id__}] models cache restore[{slot}] error: {e}")
+                continue
+            if isinstance(models, list):
+                self._fetched_models[slot] = [str(m) for m in models if str(m).strip()]
+
+    def _save_models_cache(self, slot):
+        key = f"ai_fetched_models{slot}"
+        models = list(self._fetched_models[slot])[:MODELS_CACHE_LIMIT]
+        raw = json.dumps(models) if models else ""
+        try:
+            if str(self.get_setting(key, "") or "") == raw:
+                return
+        except Exception as e:
+            log(f"[{__id__}] models cache read error: {e}")
+            return
+        self._save_setting(key, raw)
+
+    def _start_models_auto_loop(self):
+        if self._models_thread_started:
+            return
+        self._models_thread_started = True
+
+        def loop():
+            if not self._models_auto_sleep(10.0):
+                return
+            while not self._unloaded:
+                try:
+                    if self._cfg.get("ai_enabled") and self._cfg.get("ai_models_autofetch", True):
+                        for slot in (0, 1):
+                            if self._unloaded:
+                                return
+                            self._fetch_models_async(slot, silent=True)
+                except Exception as e:
+                    log(f"[{__id__}] models auto fetch error: {e}")
+                if not self._models_auto_sleep(MODELS_AUTO_INTERVAL):
+                    return
+
+        try:
+            threading.Thread(target=loop, daemon=True).start()
+        except Exception as e:
+            self._models_thread_started = False
+            log(f"[{__id__}] models auto loop error: {e}")
+
+    def _models_auto_sleep(self, seconds):
+        """Спим мелкими шагами: выгрузка плагина должна останавливать цикл сразу."""
+        end = time.monotonic() + seconds
+        while not self._unloaded:
+            remain = end - time.monotonic()
+            if remain <= 0:
+                return True
+            time.sleep(min(1.0, remain))
+        return False
+
+    def _download_models(self, p_cfg):
+        headers = {"User-Agent": AI_USER_AGENT}
+        if p_cfg["type"] == "gemini":
+            url = f"{p_cfg['url']}/models"
+            headers["x-goog-api-key"] = p_cfg["key"]
+        else:
+            base = p_cfg["url"]
+            if base.endswith("/chat/completions"):
+                base = base[: -len("/chat/completions")]
+            url = f"{base}/models"
+            if p_cfg["key"]:
+                headers["Authorization"] = f"Bearer {p_cfg['key']}"
+        request = urllib.request.Request(url, headers=headers)
+        with urllib.request.urlopen(request, timeout=12) as response:
+            data = json.loads(response.read().decode("utf-8"))
+
+        if p_cfg["type"] == "gemini":
+            models = {
+                str(m.get("name", "")).replace("models/", "")
+                for m in data.get("models", [])
+                if "generateContent" in m.get("supportedGenerationMethods", [])
+            }
+            return sorted(m for m in models if m)
+
+        items = data.get("data", []) if isinstance(data, dict) else data
+        models = set()
+        for item in items:
+            model_id = item.get("id") if isinstance(item, dict) else str(item)
+            if model_id:
+                models.add(str(model_id))
+        return sorted(models)
+
+    def _fetch_models_async(self, slot=0, silent=False):
         if self._fetching_models[slot]:
-            self._toast("Уже запрашиваю список моделей…")
+            if not silent:
+                self._toast("Уже запрашиваю список моделей…")
             return
         p_cfg = self._resolve_provider_cfg(slot)
         if not p_cfg["key"] and not p_cfg["url"].lower().startswith("http://"):
-            self._toast("Сначала вставь API-ключ для этого слота")
+            if not silent:
+                self._toast("Сначала вставь API-ключ для этого слота")
             return
 
         self._fetching_models[slot] = True
-        self._toast("Запрашиваю модели (GET /models)…")
+        if not silent:
+            self._toast("Запрашиваю модели (GET /models)…")
 
         def work():
             models = []
             err = None
             try:
-                if p_cfg["type"] == "gemini":
-                    req_url = f"{p_cfg['url']}/models"
-                    req = urllib.request.Request(
-                        req_url,
-                        headers={
-                            "User-Agent": "Mozilla/5.0 (luz1k_pet plugin)",
-                            "x-goog-api-key": p_cfg["key"],
-                        },
-                    )
-                    with urllib.request.urlopen(req, timeout=12) as resp:
-                        data = json.loads(resp.read().decode("utf-8"))
-                    for m in data.get("models", []):
-                        methods = m.get("supportedGenerationMethods", [])
-                        if "generateContent" in methods:
-                            name = str(m.get("name", "")).replace("models/", "")
-                            if name:
-                                models.append(name)
-                else:
-                    base = p_cfg["url"]
-                    if base.endswith("/chat/completions"):
-                        base = base[: -len("/chat/completions")]
-                    req_url = f"{base}/models"
-                    headers = {"User-Agent": "Mozilla/5.0 (luz1k_pet plugin)"}
-                    if p_cfg["key"]:
-                        headers["Authorization"] = f"Bearer {p_cfg['key']}"
-                    req = urllib.request.Request(req_url, headers=headers)
-                    with urllib.request.urlopen(req, timeout=12) as resp:
-                        data = json.loads(resp.read().decode("utf-8"))
-                    items = data.get("data", []) if isinstance(data, dict) else data
-                    for m in items:
-                        mid = m.get("id") if isinstance(m, dict) else str(m)
-                        if mid:
-                            models.append(str(mid))
-                models = sorted(set(models))
+                models = self._download_models(p_cfg)
             except urllib.error.HTTPError as e:
                 err = f"HTTP {e.code}"
                 log(f"[{__id__}] fetch models[{slot}] http {e.code}")
@@ -7814,22 +7880,23 @@ class Luz1kPetPlugin(BasePlugin):
                 if self._unloaded:
                     return
                 if err:
-                    self._toast(f"Ошибка запроса моделей: {err[:60]}")
+                    if not silent:
+                        self._toast(f"Ошибка запроса моделей: {err[:60]}")
                     return
                 if not models:
-                    self._toast("Сервер вернул пустой список моделей")
+                    if not silent:
+                        self._toast("Сервер вернул пустой список моделей")
                     return
                 self._fetched_models[slot] = models
-                fetched_key = "ai_fetched_idx" if slot == 0 else "ai2_fetched_idx"
-                self._cfg[fetched_key] = 1
-                try:
-                    self.set_setting(fetched_key, 1, reload_settings=True)
-                except Exception:
-                    try:
-                        self.set_setting(fetched_key, 1)
-                    except Exception:
-                        pass
-                self._toast(f"Загружено моделей: {len(models)} ({models[0]})")
+                if not silent:
+                    fetched_key = "ai_fetched_idx" if slot == 0 else "ai2_fetched_idx"
+                    self._cfg[fetched_key] = 1
+                    self._save_setting(fetched_key, 1, reload_settings=True)
+                self._save_models_cache(slot)
+                if silent:
+                    log(f"[{__id__}] models[{slot}] автообновлено: {len(models)}")
+                else:
+                    self._toast(f"Загружено моделей: {len(models)} ({models[0]})")
 
             run_on_ui_thread(done)
 
@@ -7837,32 +7904,17 @@ class Luz1kPetPlugin(BasePlugin):
 
     def _ai_slot_ready(self, slot):
         p = self._resolve_provider_cfg(slot)
-        if p["type"] == "openai" and p["url"].lower().startswith("http://"):
-            return True
-        return bool(p["key"])
+        return (p["type"] == "openai" and p["url"].lower().startswith("http://")) or bool(p["key"])
 
     def _ai_ready(self):
-        if not self._cfg.get("ai_enabled"):
-            return False
-        return self._ai_slot_ready(0) or self._ai_slot_ready(1)
-
-    def _ai_primary_ready(self):
-        return self._ai_slot_ready(0)
+        return bool(self._cfg.get("ai_enabled")) and (self._ai_slot_ready(0) or self._ai_slot_ready(1))
 
     def _ai_providers(self, now):
-        slots = []
-        if self._ai_slot_ready(0) and now >= self._ai_bo[0]:
-            slots.append(0)
-        if self._ai_slot_ready(1) and now >= self._ai_bo[1]:
-            slots.append(1)
-
+        slots = [slot for slot in (0, 1) if self._ai_slot_ready(slot) and now >= self._ai_bo[slot]]
         if len(slots) > 1 and self._cfg.get("ai_autoroute", True):
             self._auto_route_idx = (self._auto_route_idx + 1) % len(slots)
             slots = slots[self._auto_route_idx:] + slots[: self._auto_route_idx]
         return slots
-
-    def _ai_provider_cfg(self, index):
-        return self._resolve_provider_cfg(index)
 
     def _say(self, category, force=False, name=None, ctx=None):
         if self._bubble is None or (not force and not self._cfg.get("phrases", True)):
@@ -7899,7 +7951,7 @@ class Luz1kPetPlugin(BasePlugin):
             self._ai_idle_next = now + gap
         self._say_gen += 1
         gen = self._say_gen
-        chain = [(index, self._ai_provider_cfg(index)) for index in providers]
+        chain = [(index, self._resolve_provider_cfg(index)) for index in providers]
         history = list(self._ai_history)
         memory = self._brain_prompt()
         try:
@@ -7915,9 +7967,7 @@ class Luz1kPetPlugin(BasePlugin):
 
     def _ai_test(self):
         self._ai_bo = [0.0, 0.0]
-        self._ai_next = 0.0
-        self._ai_idle_next = 0.0
-        self._ai_err_next = 0.0
+        self._ai_next = self._ai_idle_next = self._ai_err_next = 0.0
         if not self._ai_ready():
             self._toast("Включи ИИ и укажи API-ключ провайдера")
             return
@@ -7934,12 +7984,16 @@ class Luz1kPetPlugin(BasePlugin):
             return
         self._say("hello", force=True)
 
+    def _ai_http_penalty(self, index, code):
+        if code == 429:
+            self._ai_bo[index] = time.monotonic() + AI_BACKOFF
+        elif code in (400, 401, 403, 404):
+            self._ai_bo[index] = time.monotonic() + AI_BACKOFF * 5
+        elif code >= 500:
+            self._ai_bo[index] = time.monotonic() + 30.0
+
     def _ai_worker(self, category, name, ctx, gen, chain, history, memory=""):
-        text = None
-        mood = None
-        action = None
-        remember = None
-        err = None
+        text = mood = action = remember = err = None
         try:
             for index, cfg in chain:
                 try:
@@ -7948,15 +8002,12 @@ class Luz1kPetPlugin(BasePlugin):
                         break
                 except AiHttpError as e:
                     log(f"[{__id__}] ai[{index}] http {e.code}: {e.body[:300]}")
-                    now = time.monotonic()
+                    self._ai_http_penalty(index, e.code)
                     if e.code == 429:
-                        self._ai_bo[index] = now + AI_BACKOFF
                         err = "ИИ: лимит запросов, переключаюсь…"
                     elif e.code in (400, 401, 403, 404):
-                        self._ai_bo[index] = now + AI_BACKOFF * 5
                         err = f"ИИ ({cfg.get('model')}): ошибка {e.code}, проверь ключ/модель"
                     elif e.code >= 500:
-                        self._ai_bo[index] = now + 30.0
                         err = f"ИИ: сервер временно недоступен ({e.code})"
                 except Exception as e:
                     log(f"[{__id__}] ai[{index}] error: {e}")
@@ -8000,8 +8051,18 @@ class Luz1kPetPlugin(BasePlugin):
         min_x, max_x, min_y, max_y = bounds[:4]
         fx = (self._x - min_x) / max(1.0, max_x - min_x)
         fy = (self._y - min_y) / max(1.0, max_y - min_y)
-        horizontal = "у левого края" if fx < 0.2 else "у правого края" if fx > 0.8 else "в середине по горизонтали"
-        vertical = "вверху" if fy < 0.25 else "внизу" if fy > 0.75 else "посередине по высоте"
+        if fx < 0.2:
+            horizontal = "у левого края"
+        elif fx > 0.8:
+            horizontal = "у правого края"
+        else:
+            horizontal = "в середине по горизонтали"
+        if fy < 0.25:
+            vertical = "вверху"
+        elif fy > 0.75:
+            vertical = "внизу"
+        else:
+            vertical = "посередине по высоте"
         return f"{horizontal}, {vertical}"
 
     def _apply_action(self, action):
@@ -8125,9 +8186,7 @@ class Luz1kPetPlugin(BasePlugin):
             prompt = memory + "\n\n" + prompt
         if history:
             prompt += "\nТвои последние реплики (не повторяйся): " + " | ".join(history)
-        system = self._ai_system("ai", AI_SYSTEM)
-        if cfg.get("ai_persona"):
-            system += " Дополнительно к характеру: " + str(cfg["ai_persona"])
+        system = self._ai_system("ai", AI_SYSTEM, cfg)
         if cfg.get("type") == "openai":
             raw = self._ai_call_openai(cfg, system, prompt)
         else:
@@ -8139,16 +8198,12 @@ class Luz1kPetPlugin(BasePlugin):
         if model.startswith("models/"):
             model = model[len("models/"):]
         base = str(cfg.get("url") or AI_GEMINI_URL).rstrip("/")
-        url = f"{base}/models/{model}:generateContent"
         headers = {
             "Content-Type": "application/json",
-            "x-goog-api-key": str(cfg.get("key", "") or ""),
-            "User-Agent": "Mozilla/5.0 (luz1k_pet plugin)",
+            "x-goog-api-key": str(cfg.get("key") or ""),
+            "User-Agent": AI_USER_AGENT,
         }
-        config = {
-            "maxOutputTokens": 300 if json_mode else 220,
-            "temperature": 1.0,
-        }
+        config = {"maxOutputTokens": 300 if json_mode else 220, "temperature": 1.0}
         if json_mode:
             config["responseMimeType"] = "application/json"
         body = {
@@ -8156,7 +8211,7 @@ class Luz1kPetPlugin(BasePlugin):
             "contents": [{"role": "user", "parts": [{"text": prompt}]}],
             "generationConfig": config,
         }
-        data = self._http_json(url, headers, body)
+        data = self._http_json(f"{base}/models/{model}:generateContent", headers, body)
         parts = data["candidates"][0]["content"]["parts"]
         return "".join(str(part.get("text", "")) for part in parts if not part.get("thought"))
 
@@ -8165,12 +8220,10 @@ class Luz1kPetPlugin(BasePlugin):
         if not base.lower().startswith(("http://", "https://")):
             base = "https://" + base
         url = base if base.endswith("/chat/completions") else base + "/chat/completions"
-        headers = {
-            "Content-Type": "application/json",
-            "User-Agent": "Mozilla/5.0 (luz1k_pet plugin)",
-        }
-        if cfg.get("key"):
-            headers["Authorization"] = "Bearer " + str(cfg.get("key") or "")
+        key = str(cfg.get("key") or "")
+        headers = {"Content-Type": "application/json", "User-Agent": AI_USER_AGENT}
+        if key:
+            headers["Authorization"] = "Bearer " + key
         body = {
             "model": str(cfg.get("model") or AI_OPENAI_MODEL),
             "messages": [
@@ -8186,10 +8239,7 @@ class Luz1kPetPlugin(BasePlugin):
 
     def _parse_ai(self, raw):
         raw = str(raw or "").strip()
-        say = None
-        mood = None
-        action = None
-        remember = None
+        say = mood = action = remember = None
         match = re.search(r"\{.*\}", raw, re.S)
         if match:
             try:
@@ -8198,18 +8248,17 @@ class Luz1kPetPlugin(BasePlugin):
                 mood = str(obj.get("mood") or "").strip().lower()
                 action = str(obj.get("action") or "").strip().lower()
                 remember = str(obj.get("remember") or "").strip()
-            except Exception:
-                say = None
+            except ValueError:
+                pass
         if say is None and '"say"' in raw:
-            def grab(key):
-                found = re.search(r'"' + key + r'"\s*:\s*"([^"]*)"', raw)
-                return found.group(1).strip().lower() if found else None
-            found = re.search(r'"say"\s*:\s*"([^"]*)"', raw)
-            say = found.group(1) if found else ""
-            mood = grab("mood")
-            action = grab("action")
-            found = re.search(r'"remember"\s*:\s*"([^"]*)"', raw)
-            remember = found.group(1).strip() if found else None
+            def field(name):
+                found = re.search(r'"' + name + r'"\s*:\s*"([^"]*)"', raw)
+                return found.group(1).strip() if found else None
+
+            say = field("say") or ""
+            mood = (field("mood") or "").lower()
+            action = (field("action") or "").lower()
+            remember = field("remember")
         if say is None:
             say = "" if raw.lstrip().startswith(("{", "`")) else raw
         if mood not in MOODS:
@@ -8636,7 +8685,7 @@ class Luz1kPetPlugin(BasePlugin):
             ("Пользователь: " if role == "user" else f"{pet_name}: ") + msg
             for role, msg in past_turns
         )
-        chain = [(index, self._ai_provider_cfg(index)) for index in providers]
+        chain = [(index, self._resolve_provider_cfg(index)) for index in providers]
 
         def work():
             reply = None
@@ -8647,25 +8696,19 @@ class Luz1kPetPlugin(BasePlugin):
                         break
                 except AiHttpError as e:
                     log(f"[{__id__}] chat ai[{index}] http {e.code}: {e.body[:200]}")
-                    now = time.monotonic()
-                    if e.code == 429:
-                        self._ai_bo[index] = now + AI_BACKOFF
-                    elif e.code in (400, 401, 403, 404):
-                        self._ai_bo[index] = now + AI_BACKOFF * 5
-                    elif e.code >= 500:
-                        self._ai_bo[index] = now + 30.0
+                    self._ai_http_penalty(index, e.code)
                 except Exception as e:
                     log(f"[{__id__}] chat ai[{index}] error: {e}")
                     self._ai_bo[index] = time.monotonic() + 20.0
 
-            def finish(r=reply, t=text):
+            def finish():
                 if gen != self._chat_gen:
                     return
                 self._chat_set_busy(False)
-                if r:
-                    self._chat_deliver(r, gen)
+                if reply:
+                    self._chat_deliver(reply, gen)
                 else:
-                    self._chat_fail(t, gen)
+                    self._chat_fail(text, gen)
 
             run_on_ui_thread(finish)
 
@@ -8678,9 +8721,7 @@ class Luz1kPetPlugin(BasePlugin):
         return True
 
     def _ai_chat_call(self, cfg, user_text, history):
-        system = self._ai_system("chat", AI_CHAT_SYSTEM)
-        if cfg.get("ai_persona"):
-            system += " Дополнительно к характеру: " + str(cfg["ai_persona"])
+        system = self._ai_system("chat", AI_CHAT_SYSTEM, cfg)
         parts = []
         memory = self._brain_prompt()
         if memory:
