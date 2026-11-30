@@ -62,7 +62,7 @@ __description__ = (
     "Реплики может генерировать нейросеть (Gemini или любой OpenAI-совместимый API)."
 )
 __author__ = "@shizukiqx"
-__version__ = "3.3"
+__version__ = "3.4"
 __app_version__ = ">=12.10.6"
 __sdk_version__ = ">=1.4.5.7"
 __category__ = ["fun", "integrations"]
@@ -3103,7 +3103,7 @@ class Luz1kBrain:
             try:
                 with open(self.path, "r", encoding="utf-8") as f:
                     sources.append((f.read(), True))
-            except Exception:
+            except OSError:
                 pass
         if fallback:
             sources.append((fallback, False))
@@ -3140,6 +3140,8 @@ class Luz1kBrain:
                 if isinstance(default, float):
                     value = float(value)
                 elif isinstance(default, int):
+                    if isinstance(value, bool):
+                        continue
                     value = int(value)
                 elif isinstance(default, str):
                     value = str(value)
@@ -3181,6 +3183,10 @@ class Luz1kBrain:
                     f.write(payload)
                 os.replace(tmp, self.path)
             except Exception:
+                try:
+                    os.remove(tmp)
+                except OSError:
+                    pass
                 return False
             self.dirty = False
             return True
@@ -4341,7 +4347,17 @@ class Luz1kPetPlugin(BasePlugin):
                 default=0,
                 items=models_slot0,
                 icon="msg_stats",
-                on_change=lambda v: self._on_cfg_change("ai_fetched_idx", int(v)),
+                on_change=lambda v: (
+                    self._on_cfg_change("ai_fetched_idx", int(v)),
+                    self._save_setting(
+                        "ai_fetched_name",
+                        models_slot0[int(v)] if 0 < int(v) < len(models_slot0) else "",
+                    ),
+                    self._on_cfg_change(
+                        "ai_fetched_name",
+                        models_slot0[int(v)] if 0 < int(v) < len(models_slot0) else "",
+                    ),
+                ),
             ),
             Input(
                 key="ai_model",
@@ -7730,6 +7746,21 @@ class Luz1kPetPlugin(BasePlugin):
         self._save_models_cache(slot)
         self._save_setting(f"{prefix}_fetched_idx", 0, reload_settings=True)
 
+    def _selected_fetched_model(self, slot=0):
+        """Выбор хранится по имени, чтобы обновление списка не подменяло модель молча."""
+        prefix = "ai" if slot == 0 else "ai2"
+        models = self._fetched_models[slot]
+        if not models:
+            return ""
+        name = str(self._cfg.get(f"{prefix}_fetched_name") or self.get_setting(f"{prefix}_fetched_name", "") or "").strip()
+        if name:
+            return name if name in models else ""
+        # Legacy settings have only the 1-based index.
+        sel_idx = int(self._cfg.get(f"{prefix}_fetched_idx", 0) or 0)
+        if 0 < sel_idx <= len(models):
+            return models[sel_idx - 1]
+        return ""
+
     def _resolve_provider_cfg(self, slot=0):
         cfg = self._cfg
         prefix = "ai" if slot == 0 else "ai2"
@@ -7742,10 +7773,8 @@ class Luz1kPetPlugin(BasePlugin):
             url = "https://" + url
 
         model = str(cfg.get(f"{prefix}_model") or "").strip()
-        if not model and self._fetched_models[slot]:
-            sel_idx = int(cfg.get(f"{prefix}_fetched_idx", 0) or 0)
-            if 0 < sel_idx <= len(self._fetched_models[slot]):
-                model = self._fetched_models[slot][sel_idx - 1]
+        if not model:
+            model = self._selected_fetched_model(slot)
 
         return {
             "type": preset["type"],
@@ -7879,6 +7908,9 @@ class Luz1kPetPlugin(BasePlugin):
             def done():
                 if self._unloaded:
                     return
+                cur = self._resolve_provider_cfg(slot)
+                if (cur["type"], cur["url"], cur["key"]) != (p_cfg["type"], p_cfg["url"], p_cfg["key"]):
+                    return
                 if err:
                     if not silent:
                         self._toast(f"Ошибка запроса моделей: {err[:60]}")
@@ -7887,11 +7919,25 @@ class Luz1kPetPlugin(BasePlugin):
                     if not silent:
                         self._toast("Сервер вернул пустой список моделей")
                     return
+                prev_sel = self._selected_fetched_model(slot)
                 self._fetched_models[slot] = models
+                prefix = "ai" if slot == 0 else "ai2"
+                fetched_key = f"{prefix}_fetched_idx"
+                name_key = f"{prefix}_fetched_name"
                 if not silent:
-                    fetched_key = "ai_fetched_idx" if slot == 0 else "ai2_fetched_idx"
-                    self._cfg[fetched_key] = 1
-                    self._save_setting(fetched_key, 1, reload_settings=True)
+                    sel_name, sel_idx = models[0], 1
+                elif prev_sel in models:
+                    sel_name, sel_idx = prev_sel, models.index(prev_sel) + 1
+                else:
+                    sel_name, sel_idx = "", 0
+                prev_name = self._cfg.get(name_key)
+                prev_idx = self._cfg.get(fetched_key)
+                self._cfg[name_key] = sel_name
+                self._cfg[fetched_key] = sel_idx
+                if not silent or sel_name != prev_name:
+                    self._save_setting(name_key, sel_name)
+                if not silent or sel_idx != prev_idx:
+                    self._save_setting(fetched_key, sel_idx, reload_settings=True)
                 self._save_models_cache(slot)
                 if silent:
                     log(f"[{__id__}] models[{slot}] автообновлено: {len(models)}")
