@@ -7539,8 +7539,17 @@ class Luz1kPetPlugin(BasePlugin):
 
     def _user_name(self):
         name = str(self._cfg.get("brain_name") or "").strip()
-        if not name and self._brain is not None:
-            name = str(self._brain.data.get("tg_name") or "").strip()
+        data = getattr(self._brain, "data", None)
+        if not name and data is not None:
+            name = str(data.get("tg_name") or "").strip()
+            if not name and self._brain_active():
+                captured = self._tg_first_name()
+                if captured:
+                    with self._brain.lock:
+                        data["tg_name"] = captured
+                        self._brain.dirty = True
+                        self._brain_dirty()
+                    name = captured
         return name[:30] or None
 
     def _brain_active(self):
